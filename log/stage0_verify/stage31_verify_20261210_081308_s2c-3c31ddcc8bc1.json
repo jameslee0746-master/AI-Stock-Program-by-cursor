@@ -1,0 +1,288 @@
+{
+  "verdict": "WARN",
+  "insufficient_reason": "",
+  "session_id": "s2c-3c31ddcc8bc1",
+  "session_start": "2026-12-10T08:13:08.657090",
+  "session_finished": "2026-12-10T21:11:07.655472",
+  "paths": {
+    "jsonl": "C:\\cursorAI_work\\logs\\stage2c_login_only_20261210_081308_3c31ddcc8bc1.jsonl",
+    "stats": "C:\\cursorAI_work\\data\\scalp\\collector_stats.json",
+    "tick": "C:\\cursorAI_work\\data\\scalp\\tick_005930_20261210_observe_part001.csv",
+    "orderbook": "C:\\cursorAI_work\\data\\scalp\\orderbook_005930_20261210_observe_part001.csv"
+  },
+  "checks": [
+    {
+      "name": "jsonl_session_start_count",
+      "status": "PASS",
+      "detail": "SESSION_START=1"
+    },
+    {
+      "name": "jsonl_session_finished_count",
+      "status": "PASS",
+      "detail": "SESSION_FINISHED=1"
+    },
+    {
+      "name": "jsonl_session_id_unique",
+      "status": "PASS",
+      "detail": "session_ids=['s2c-3c31ddcc8bc1']"
+    },
+    {
+      "name": "stats_session_id_match",
+      "status": "PASS",
+      "detail": "stats='s2c-3c31ddcc8bc1' jsonl='s2c-3c31ddcc8bc1'"
+    },
+    {
+      "name": "stats_session_start_match",
+      "status": "PASS",
+      "detail": "stats='2026-12-10T08:13:08.657090' start.ts='2026-12-10T08:13:08.657090'"
+    },
+    {
+      "name": "stats_session_finished_match",
+      "status": "PASS",
+      "detail": "stats='2026-12-10T21:11:07.655472' finished.ts='2026-12-10T21:11:07.655472'"
+    },
+    {
+      "name": "csv_recv_iso_in_session_window",
+      "status": "PASS",
+      "detail": "tick_out=0 hoga_out=0 window=2026-12-10T08:13:08.657090..2026-12-10T21:11:07.655472"
+    },
+    {
+      "name": "shutdown_complete",
+      "status": "PASS",
+      "detail": "shutdown_status='COMPLETE'"
+    },
+    {
+      "name": "stats_dump_ok",
+      "status": "PASS",
+      "detail": "stats_dump_ok=True shutdown_status='COMPLETE'"
+    },
+    {
+      "name": "bridge_closed",
+      "status": "PASS",
+      "detail": "bridge_status='CLOSED'"
+    },
+    {
+      "name": "screen_8101",
+      "status": "PASS",
+      "detail": "8101='NOT_REGISTERED'"
+    },
+    {
+      "name": "screen_8102",
+      "status": "PASS",
+      "detail": "8102='NOT_REGISTERED'"
+    },
+    {
+      "name": "screens_active_false",
+      "status": "PASS",
+      "detail": "screens_active=False"
+    },
+    {
+      "name": "pending_zero",
+      "status": "PASS",
+      "detail": "all=0"
+    },
+    {
+      "name": "terminal_losses_zero",
+      "status": "PASS",
+      "detail": "terminal_losses=0"
+    },
+    {
+      "name": "setrealremove_8101",
+      "status": "PASS",
+      "detail": "8101=1"
+    },
+    {
+      "name": "setrealremove_8102",
+      "status": "PASS",
+      "detail": "8102=1"
+    },
+    {
+      "name": "sendorder_orig_zero",
+      "status": "PASS",
+      "detail": "SendOrder total=0"
+    },
+    {
+      "name": "commterminate_orig_zero",
+      "status": "PASS",
+      "detail": "CommTerminate total=0"
+    },
+    {
+      "name": "tick_rows_vs_write_ok",
+      "status": "PASS",
+      "detail": "csv=202715 expected=202715 files.rows=202715 tick_callbacks=202715"
+    },
+    {
+      "name": "orderbook_rows_vs_write_ok",
+      "status": "PASS",
+      "detail": "csv=153010 expected=153010 files.rows=153010 hoga_callbacks=153010"
+    },
+    {
+      "name": "write_ok_sum",
+      "status": "PASS",
+      "detail": "csv_sum=355725 write_ok=355725"
+    },
+    {
+      "name": "tick_seq_monotonic",
+      "status": "PASS",
+      "detail": "reversals=0"
+    },
+    {
+      "name": "orderbook_seq_monotonic",
+      "status": "PASS",
+      "detail": "reversals=0"
+    },
+    {
+      "name": "tick_recv_iso_monotonic",
+      "status": "PASS",
+      "detail": "reversals=0"
+    },
+    {
+      "name": "orderbook_recv_iso_monotonic",
+      "status": "PASS",
+      "detail": "reversals=0"
+    },
+    {
+      "name": "fid_missing_zero",
+      "status": "PASS",
+      "detail": "tick_csv=0 hoga_csv=0 fid13_missing=0 fid15_missing=0"
+    },
+    {
+      "name": "gap_over_60s",
+      "status": "WARN",
+      "detail": "tick=10 orderbook=2 merged=9"
+    }
+  ],
+  "notes": {
+    "gaps": {
+      "tick": [
+        {
+          "from": "2026-12-10T08:30:02.027661",
+          "to": "2026-12-10T08:31:38.136852",
+          "gap_sec": 96.109191
+        },
+        {
+          "from": "2026-12-10T08:31:38.136852",
+          "to": "2026-12-10T09:00:12.804751",
+          "gap_sec": 1714.667899
+        },
+        {
+          "from": "2026-12-10T15:19:59.281257",
+          "to": "2026-12-10T15:30:09.763287",
+          "gap_sec": 610.48203
+        },
+        {
+          "from": "2026-12-10T15:30:09.763287",
+          "to": "2026-12-10T15:39:59.253898",
+          "gap_sec": 589.490611
+        },
+        {
+          "from": "2026-12-10T15:40:20.961430",
+          "to": "2026-12-10T15:44:41.249719",
+          "gap_sec": 260.288289
+        },
+        {
+          "from": "2026-12-10T15:44:41.249719",
+          "to": "2026-12-10T15:47:36.847402",
+          "gap_sec": 175.597683
+        },
+        {
+          "from": "2026-12-10T15:47:36.847402",
+          "to": "2026-12-10T15:50:31.740833",
+          "gap_sec": 174.893431
+        },
+        {
+          "from": "2026-12-10T15:50:38.941760",
+          "to": "2026-12-10T15:56:29.138681",
+          "gap_sec": 350.196921
+        },
+        {
+          "from": "2026-12-10T15:56:29.138681",
+          "to": "2026-12-10T15:58:28.342610",
+          "gap_sec": 119.203929
+        },
+        {
+          "from": "2026-12-10T15:58:28.342610",
+          "to": "2026-12-10T15:59:38.842248",
+          "gap_sec": 70.499638
+        }
+      ],
+      "orderbook": [
+        {
+          "from": "2026-12-10T15:30:09.765925",
+          "to": "2026-12-10T15:39:59.755589",
+          "gap_sec": 589.989664
+        },
+        {
+          "from": "2026-12-10T15:39:59.755589",
+          "to": "2026-12-10T16:00:00.744094",
+          "gap_sec": 1200.988505
+        }
+      ],
+      "merged": [
+        {
+          "from": "2026-12-10T08:30:02.027661",
+          "to": "2026-12-10T08:31:38.136852",
+          "gap_sec": 96.109191
+        },
+        {
+          "from": "2026-12-10T08:31:38.136852",
+          "to": "2026-12-10T08:50:00.117026",
+          "gap_sec": 1101.980174
+        },
+        {
+          "from": "2026-12-10T15:30:09.765925",
+          "to": "2026-12-10T15:39:59.253898",
+          "gap_sec": 589.487973
+        },
+        {
+          "from": "2026-12-10T15:40:20.961430",
+          "to": "2026-12-10T15:44:41.249719",
+          "gap_sec": 260.288289
+        },
+        {
+          "from": "2026-12-10T15:44:41.249719",
+          "to": "2026-12-10T15:47:36.847402",
+          "gap_sec": 175.597683
+        },
+        {
+          "from": "2026-12-10T15:47:36.847402",
+          "to": "2026-12-10T15:50:31.740833",
+          "gap_sec": 174.893431
+        },
+        {
+          "from": "2026-12-10T15:50:38.941760",
+          "to": "2026-12-10T15:56:29.138681",
+          "gap_sec": 350.196921
+        },
+        {
+          "from": "2026-12-10T15:56:29.138681",
+          "to": "2026-12-10T15:58:28.342610",
+          "gap_sec": 119.203929
+        },
+        {
+          "from": "2026-12-10T15:58:28.342610",
+          "to": "2026-12-10T15:59:38.842248",
+          "gap_sec": 70.499638
+        }
+      ]
+    },
+    "tick_hoga_delta_sec": {
+      "tick_first": "2026-12-10T08:30:02.027661",
+      "tick_last": "2026-12-10T19:59:58.932418",
+      "orderbook_first": "2026-12-10T08:50:00.117026",
+      "orderbook_last": "2026-12-10T19:59:59.728523",
+      "start_delta_sec": -1198.089365,
+      "end_delta_sec": -0.796105
+    },
+    "dup_suspect": 61275,
+    "dup_suspect_note": "dup_suspect 는 참고 지표이며 데이터 손실(terminal_losses)로 판정하지 않는다."
+  },
+  "counts": {
+    "jsonl_events": 4634,
+    "tick_rows": 202715,
+    "orderbook_rows": 153010,
+    "write_ok": 355725,
+    "dup_suspect": 61275,
+    "terminal_losses": 0
+  }
+}
