@@ -22,7 +22,7 @@ from .call_budget import (
     PersistentCallBudget,
     SystemClock,
     ensure_exclusive_environment,
-    initialize_install,
+    provision_first_install,
     witness_paths,
 )
 from .config import (
@@ -107,12 +107,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
             return 5
-        initialize_install(
+        provision_first_install(
             cfg.ledger_dir,
             cfg.resolved_protected_root(),
             SystemClock(),
             confirmed=True,
+            new_machine=True,
             quiet_hold_sec=cfg.first_run_quiet_hold_sec,
+            registry_key=cfg.resolved_registry_key(),
         )
         print(
             json.dumps(
@@ -162,6 +164,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             budget = PersistentCallBudget(
                 cfg.ledger_dir,
                 protected_root=cfg.resolved_protected_root(),
+                registry_key=cfg.resolved_registry_key(),
                 min_interval_sec=cfg.min_interval_sec,
                 max_per_second=cfg.max_per_second,
                 max_per_minute=cfg.max_per_minute,

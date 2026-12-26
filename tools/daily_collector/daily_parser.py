@@ -23,6 +23,7 @@ from .config import (
 )
 
 _YYYYMMDD_RE = re.compile(r"^\d{8}$")
+_STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _PRICE_INT_RE = re.compile(r"^[+-]{0,2}\d+$")
 _NONNEG_INT_RE = re.compile(r"^\+?\d+$")
 
@@ -101,6 +102,32 @@ def compute_assumed_krw(
     return int(s) * TRADING_VALUE_UNIT_MULTIPLIERS[unit], None
 
 
+def normalize_response_stock_code(raw: str) -> Optional[str]:
+    """Normalize only an allowed response form. Never substitutes the requested code."""
+    text = (raw or "").strip()
+    if text.startswith("A") and len(text) == 7 and text[1:].isdigit():
+        text = text[1:]
+    if _STOCK_CODE_RE.match(text):
+        return text
+    return None
+
+
+def parse_response_stock_code(raw: str, requested_stock_code: str, errors: List[str]) -> str:
+    """Keep the response code. Empty or mismatched codes are parse errors."""
+    original = "" if raw is None else str(raw)
+    stripped = original.strip()
+    if not stripped:
+        errors.append("MISSING_RESPONSE_STOCK_CODE")
+        return ""
+    normalized = normalize_response_stock_code(stripped)
+    if normalized is None:
+        errors.append(f"INVALID_RESPONSE_STOCK_CODE:{original!r}")
+        return stripped
+    if normalized != requested_stock_code:
+        errors.append(f"RESPONSE_STOCK_CODE_MISMATCH:requested={requested_stock_code}:response={normalized}")
+    return normalized
+
+
 def parse_trade_date(raw: str, errors: List[str]) -> Optional[str]:
     s = raw.strip()
     if not s:
@@ -138,6 +165,7 @@ def parse_opt10081_rows(
             if k not in raw_copy:
                 raw_copy[k] = "" if v is None else str(v)
 
+        response_code = parse_response_stock_code(raw_copy.get("종목코드", ""), requested_stock_code, errors)
         trade_date = parse_trade_date(raw_copy.get("일자", ""), errors)
         open_p = parse_price_field(raw_copy.get("시가", ""), "OPEN", errors)
         high_p = parse_price_field(raw_copy.get("고가", ""), "HIGH", errors)
@@ -155,7 +183,7 @@ def parse_opt10081_rows(
         parsed.append(
             ParsedDailyBar(
                 source=DATA_SOURCE_KIWOOM_OPT10081,
-                stock_code=requested_stock_code,
+                stock_code=response_code,
                 stock_name=stock_name,
                 trade_date=trade_date,
                 open_price=open_p,

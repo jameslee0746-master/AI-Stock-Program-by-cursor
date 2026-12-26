@@ -9,19 +9,38 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 import subprocess
 import threading
 import time
+import uuid
+import winreg
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .ledger_lock import CrossProcessLedgerLock, LedgerLockBlocked
 
 OCX_MODULE_NEEDLES = ("khopenapi.ocx", "khopenapi")
 KNOWN_OCX_EXE_NAMES = ("opstarter.exe", "nkmini.exe", "khopenapi.exe", "koastudiosa.exe")
 QUIET_HOLD_SEC_DEFAULT = 3600.0
 WALL_BACKWARD_TOLERANCE_SEC = 1.0
+DEFAULT_REGISTRY_KEY = r"Software\CursorAI\DailyCollector"
+ALLOWED_TR_RESULT_FETCH_STATUSES = frozenset(
+    {
+        "OK",
+        "EMPTY",
+        "TIMEOUT",
+        "TR_ERROR",
+        "RATE_LIMITED",
+        "QUERY_RESTRICTED",
+        "FETCH_FAILED_FINAL",
+        "RESPONSE_PROCESSING_FAILED",
+        "FETCH_FAILED",
+    }
+)
 
 
 class BudgetError(RuntimeError):
@@ -70,6 +89,10 @@ class ClockSourceError(BudgetError):
 
 class RateLimitExceededError(BudgetError):
     """Raised when a rolling window or the per-stock attempt cap is reached."""
+
+
+class UnresolvedIntentError(BudgetError):
+    """Raised when a TR_INTENT has no matching TR_RESULT. Manual recovery is required."""
 
 
 class ProcessExclusionError(RuntimeError):
@@ -144,6 +167,134 @@ def _line_hash(payload: Dict[str, object]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _require_exact_int(value: object, field: str, *, minimum: Optional[int] = None) -> int:
+    if type(value) is not int:
+        raise LedgerCorruptError(f"{field} must be an exact int")
+    if minimum is not None and value < minimum:
+        raise LedgerCorruptError(f"{field} is below the allowed minimum")
+    return value
+
+
+def _require_exact_str(value: object, field: str, *, allow_empty: bool = False) -> str:
+    if type(value) is not str:
+        raise LedgerCorruptError(f"{field} must be an exact str")
+    if not allow_empty and value == "":
+        raise LedgerCorruptError(f"{field} must not be empty")
+    return value
+
+
+def _require_number(value: object, field: str) -> float:
+    if type(value) is bool or type(value) not in (int, float):
+        raise LedgerCorruptError(f"{field} must be a non-bool number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise LedgerCorruptError(f"{field} must be a finite number")
+    return number
+
+
+def _require_timestamp(value: object, field: str) -> float:
+    number = _require_number(value, field)
+    if number < 0:
+        raise LedgerCorruptError(f"{field} must not be a negative epoch time")
+    return number
+
+
+def _require_utc_timestamp(value: object, field: str) -> str:
+    text = _require_exact_str(value, field)
+    candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError as exc:
+        raise LedgerCorruptError(f"{field} is not a valid ISO 8601 UTC timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise LedgerCorruptError(f"{field} must include a UTC timezone")
+    if parsed.utcoffset().total_seconds() != 0:
+        raise LedgerCorruptError(f"{field} must use UTC offset 0")
+    return text
+
+
+def _require_allowed_fetch_status(value: object, field: str = "TR_RESULT.fetch_status") -> str:
+    status = _require_exact_str(value, field)
+    if status not in ALLOWED_TR_RESULT_FETCH_STATUSES:
+        raise LedgerCorruptError(f"{field} is not an allowed fetch_status")
+    return status
+
+
+def _require_seq(value: object, expected: int, idx: int) -> int:
+    if type(value) is not int or value <= 0 or value != expected:
+        raise LedgerCorruptError(f"sequence mismatch at line {idx}")
+    return value
+
+
+def _validate_tr_intent_record(rec: Dict[str, object]) -> None:
+    _require_exact_str(rec.get("request_id"), "TR_INTENT.request_id")
+    _require_exact_str(rec.get("stock_code"), "TR_INTENT.stock_code")
+    call_class = _require_exact_str(rec.get("call_class"), "TR_INTENT.call_class")
+    if call_class not in ("INITIAL", "RETRY", "CONTINUATION"):
+        raise LedgerCorruptError("TR_INTENT.call_class is invalid")
+    _require_exact_int(rec.get("attempt_no"), "TR_INTENT.attempt_no", minimum=1)
+    _require_timestamp(rec.get("started_at_ts"), "TR_INTENT.started_at_ts")
+    _require_exact_int(rec.get("started_monotonic_ms"), "TR_INTENT.started_monotonic_ms", minimum=0)
+    _require_exact_str(rec.get("boot_id"), "TR_INTENT.boot_id")
+    _require_exact_str(rec.get("screen_no"), "TR_INTENT.screen_no")
+    _require_exact_str(rec.get("tr_code"), "TR_INTENT.tr_code")
+    _require_exact_str(rec.get("base_date"), "TR_INTENT.base_date")
+    _require_exact_str(rec.get("adjust_flag"), "TR_INTENT.adjust_flag")
+    _require_exact_int(rec.get("prev_next"), "TR_INTENT.prev_next")
+    _require_exact_str(rec.get("parent_request_id"), "TR_INTENT.parent_request_id", allow_empty=True)
+    _require_utc_timestamp(rec.get("request_started_at_utc"), "TR_INTENT.request_started_at_utc")
+    counts = _require_exact_str(rec.get("counts_toward_budget"), "TR_INTENT.counts_toward_budget")
+    if counts != "Y":
+        raise LedgerCorruptError("TR_INTENT.counts_toward_budget must be Y")
+    _require_exact_int(rec.get("seq"), "TR_INTENT.seq", minimum=1)
+    _require_exact_str(rec.get("line_sha256"), "TR_INTENT.line_sha256")
+
+
+def _validate_tr_result_record(rec: Dict[str, object]) -> None:
+    _require_exact_str(rec.get("request_id"), "TR_RESULT.request_id")
+    comm_rq_return = rec.get("comm_rq_return")
+    if comm_rq_return is not None and type(comm_rq_return) is not int:
+        raise LedgerCorruptError("TR_RESULT.comm_rq_return must be None or an exact int")
+    _require_allowed_fetch_status(rec.get("fetch_status"), "TR_RESULT.fetch_status")
+    _require_exact_str(rec.get("fail_reason"), "TR_RESULT.fail_reason", allow_empty=True)
+    _require_exact_int(rec.get("repeat_cnt"), "TR_RESULT.repeat_cnt", minimum=0)
+    _require_exact_str(rec.get("prev_next_received"), "TR_RESULT.prev_next_received")
+    _require_exact_str(rec.get("msg_category"), "TR_RESULT.msg_category", allow_empty=True)
+    _require_timestamp(rec.get("result_recorded_at_ts"), "TR_RESULT.result_recorded_at_ts")
+    _require_exact_int(rec.get("result_monotonic_ms"), "TR_RESULT.result_monotonic_ms", minimum=0)
+    _require_utc_timestamp(rec.get("result_recorded_at_utc"), "TR_RESULT.result_recorded_at_utc")
+    counts = _require_exact_str(rec.get("counts_toward_budget"), "TR_RESULT.counts_toward_budget")
+    if counts != "N":
+        raise LedgerCorruptError("TR_RESULT.counts_toward_budget must be N")
+    _require_exact_int(rec.get("seq"), "TR_RESULT.seq", minimum=1)
+    _require_exact_str(rec.get("line_sha256"), "TR_RESULT.line_sha256")
+
+
+def _validate_journal_record(rec: Dict[str, object]) -> None:
+    rtype = rec.get("record_type")
+    if type(rtype) is not str or rtype == "":
+        raise LedgerCorruptError("record_type must be a non-empty exact str")
+    if rtype == "TR_INTENT":
+        _validate_tr_intent_record(rec)
+    elif rtype == "TR_RESULT":
+        _validate_tr_result_record(rec)
+
+
+def _parse_journal_line(raw: str, idx: int, expected_seq: int) -> Dict[str, object]:
+    try:
+        rec = json.loads(raw)
+    except Exception as exc:
+        raise LedgerCorruptError(f"partial or invalid journal line {idx}: {exc}") from exc
+    if not isinstance(rec, dict):
+        raise LedgerCorruptError(f"sequence mismatch at line {idx}")
+    _require_seq(rec.get("seq"), expected_seq, idx)
+    digest = rec.get("line_sha256")
+    if type(digest) is not str or digest != _line_hash(rec):
+        raise LedgerCorruptError(f"checksum mismatch at seq {rec.get('seq')}")
+    _validate_journal_record(rec)
+    return rec
+
+
 def _fsync_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -212,6 +363,60 @@ class IntentRecord:
     prev_next: int
 
 
+def canonical_ledger_path(ledger_dir: Path) -> str:
+    return str(Path(ledger_dir).resolve())
+
+
+def _registry_read(registry_key: str) -> Optional[Dict[str, object]]:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_key) as handle:
+            raw, _kind = winreg.QueryValueEx(handle, "InstallRecord")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise InstallUnverifiedBlocked(f"install registry cannot be read: {exc}") from exc
+    try:
+        data = json.loads(str(raw))
+    except json.JSONDecodeError as exc:
+        raise InstallUnverifiedBlocked(f"install registry is damaged: {exc}") from exc
+    if not isinstance(data, dict):
+        raise InstallUnverifiedBlocked("install registry is not an object")
+    return data
+
+
+def _registry_write(registry_key: str, payload: Dict[str, object]) -> None:
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key) as handle:
+            winreg.SetValueEx(handle, "InstallRecord", 0, winreg.REG_SZ, json.dumps(payload, ensure_ascii=False))
+    except OSError as exc:
+        raise InstallUnverifiedBlocked(f"install registry cannot be written: {exc}") from exc
+
+
+def delete_test_registry_key(registry_key: str) -> None:
+    """Remove a test-only registry key. Production code does not call this."""
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, registry_key)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+
+
+def _stamp_integrity(payload: Dict[str, object]) -> str:
+    body = {key: payload[key] for key in sorted(payload) if key != "integrity"}
+    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _any_install_trace(ledger_dir: Path, paths: Dict[str, Path], registry_key: str) -> bool:
+    if _registry_read(registry_key) is not None:
+        return True
+    journal = Path(ledger_dir) / PersistentCallBudget.JOURNAL_NAME
+    header = Path(ledger_dir) / PersistentCallBudget.HEADER_NAME
+    watched = [journal, header, *paths.values()]
+    return any(Path(item).exists() for item in watched if Path(item) != paths["root"])
+
+
 def default_protected_root() -> Path:
     """Install witnesses live outside the project tree. This is not the call journal."""
     local = os.environ.get("LOCALAPPDATA")
@@ -253,7 +458,7 @@ def _witness_readable(paths: Dict[str, Path]) -> None:
     root = paths["root"]
     try:
         root.mkdir(parents=True, exist_ok=True)
-        probe = root / ".readable"
+        probe = root / f".readable.{os.getpid()}"
         _fsync_write_text(probe, "ok")
         probe.unlink()
     except OSError as exc:
@@ -267,22 +472,48 @@ def initialize_install(
     *,
     confirmed: bool,
     quiet_hold_sec: float = QUIET_HOLD_SEC_DEFAULT,
+    registry_key: str = DEFAULT_REGISTRY_KEY,
 ) -> None:
-    """Create witnesses and an empty journal. Refuses to replace an existing install."""
+    """Reinstall is not a supported operation. Missing traces are not a new install."""
+    del clock, quiet_hold_sec
     if not confirmed:
         raise ConfirmationRequired("initialize_install requires confirmed=True")
     ledger_dir = Path(ledger_dir)
     protected_root = Path(protected_root)
     _assert_witness_separated(protected_root, ledger_dir)
     paths = witness_paths(protected_root)
+    if _registry_read(registry_key) is not None or _any_install_trace(ledger_dir, paths, registry_key):
+        raise AlreadyInitialized("existing install traces cannot be replaced with an empty ledger")
+    raise InstallUnverifiedBlocked(
+        "install state cannot be verified; refusing to treat a blank machine as a new install"
+    )
+
+
+def provision_first_install(
+    ledger_dir: Path,
+    protected_root: Path,
+    clock: Clock,
+    *,
+    confirmed: bool,
+    new_machine: bool,
+    quiet_hold_sec: float = QUIET_HOLD_SEC_DEFAULT,
+    registry_key: str = DEFAULT_REGISTRY_KEY,
+) -> None:
+    """Create the first install only when the operator attests a never-installed machine."""
+    if not confirmed or not new_machine:
+        raise ConfirmationRequired("first install requires confirmed=True and new_machine=True")
+    ledger_dir = Path(ledger_dir)
+    protected_root = Path(protected_root)
+    _assert_witness_separated(protected_root, ledger_dir)
+    paths = witness_paths(protected_root)
     _witness_readable(paths)
+    if _registry_read(registry_key) is not None or _any_install_trace(ledger_dir, paths, registry_key):
+        raise AlreadyInitialized("install traces already exist; empty reinstall is refused")
+    now_mono = int(clock.mono_ms())
+    install_id = uuid.uuid4().hex
+    ledger_resolved = canonical_ledger_path(ledger_dir)
     journal = ledger_dir / PersistentCallBudget.JOURNAL_NAME
     header = ledger_dir / PersistentCallBudget.HEADER_NAME
-    if paths["registry"].exists() or paths["stamp"].exists() or paths["marker"].exists():
-        raise AlreadyInitialized("install witnesses already exist; reset is not implemented")
-    if journal.exists() or header.exists() or paths["backup"].exists() or paths["block"].exists():
-        raise LedgerMissingBlocked("local ledger files exist without a matching new-install state")
-    now_mono = int(clock.mono_ms())
     ledger_dir.mkdir(parents=True, exist_ok=True)
     _fsync_write_text(journal, "")
     _fsync_write_text(
@@ -292,25 +523,42 @@ def initialize_install(
     _fsync_write_text(paths["backup"], "")
     marker = {
         "created_at_utc": _utc_iso(clock.wall()),
+        "install_id": install_id,
+        "ledger_path": ledger_resolved,
         "quiet_hold_boot_id": clock.boot_id(),
         "quiet_hold_until_mono_ms": now_mono + int(quiet_hold_sec * 1000),
-        "note": "Deleting the witnesses and the journal is outside what this program can restore.",
+        "note": "Deleting the witnesses, registry, and journal cannot be distinguished from a new machine.",
     }
     _write_json_protected(paths["marker"], marker)
     registry = {
         "installed_at_utc": _utc_iso(clock.wall()),
-        "journal_dir": str(ledger_dir),
+        "install_id": install_id,
+        "journal_dir": ledger_resolved,
+        "ledger_path": ledger_resolved,
         "witness": "witness_a",
     }
     _write_json_protected(paths["registry"], registry)
-    _write_json_protected(
-        paths["stamp"],
-        {"installed_at_utc": registry["installed_at_utc"], "witness": "witness_b"},
+    stamp = {
+        "installed_at_utc": registry["installed_at_utc"],
+        "install_id": install_id,
+        "ledger_path": ledger_resolved,
+        "witness": "witness_b",
+    }
+    stamp["integrity"] = _stamp_integrity(stamp)
+    _write_json_protected(paths["stamp"], stamp)
+    _registry_write(
+        registry_key,
+        {
+            "install_id": install_id,
+            "ledger_path": ledger_resolved,
+            "protected_root": str(protected_root.resolve()),
+            "installed_at_utc": registry["installed_at_utc"],
+        },
     )
     _fsync_append_line(
         paths["init_history"],
         json.dumps(
-            {"event": "INITIAL_INSTALL", "at_utc": registry["installed_at_utc"]},
+            {"event": "INITIAL_INSTALL", "install_id": install_id, "at_utc": registry["installed_at_utc"]},
             ensure_ascii=False,
         ),
     )
@@ -321,15 +569,8 @@ def _validate_journal_text(text: str) -> int:
         raise LedgerCorruptError("blank line in journal")
     seq = 0
     for idx, raw in enumerate([line for line in text.splitlines() if line.strip()], start=1):
-        try:
-            rec = json.loads(raw)
-        except Exception as exc:
-            raise LedgerCorruptError(f"partial or invalid journal line {idx}: {exc}") from exc
-        if not isinstance(rec, dict) or rec.get("seq") != seq + 1:
-            raise LedgerCorruptError(f"sequence mismatch at line {idx}")
-        if rec.get("line_sha256") != _line_hash(rec):
-            raise LedgerCorruptError(f"checksum mismatch at seq {rec.get('seq')}")
-        seq = int(rec["seq"])
+        rec = _parse_journal_line(raw, idx, seq + 1)
+        seq = rec["seq"]
     return seq
 
 
@@ -376,6 +617,7 @@ class PersistentCallBudget:
         ledger_dir: Path,
         *,
         protected_root: Path,
+        registry_key: str = DEFAULT_REGISTRY_KEY,
         clock: Clock,
         min_interval_sec: float = 1.5,
         max_per_second: int = 1,
@@ -386,7 +628,9 @@ class PersistentCallBudget:
     ) -> None:
         self.ledger_dir = Path(ledger_dir)
         self.protected_root = Path(protected_root)
+        self.registry_key = str(registry_key)
         self._paths = witness_paths(self.protected_root)
+        self._ipc = CrossProcessLedgerLock(self.ledger_dir)
         self.marker_path = self._paths["marker"]
         self.header_path = self.ledger_dir / self.HEADER_NAME
         self.journal_path = self.ledger_dir / self.JOURNAL_NAME
@@ -448,6 +692,22 @@ class PersistentCallBudget:
         if self._lock_depth == 1:
             self._lock_owner = threading.get_ident()
             self._lock_enters += 1
+            try:
+                self._ipc.acquire()
+            except LedgerLockBlocked as exc:
+                self._lock_depth -= 1
+                self._lock_owner = None
+                self._lock.release()
+                self._poison("LOCK_TIMEOUT")
+                raise BudgetPoisonedError(f"LOCK_TIMEOUT:{exc}") from exc
+            try:
+                self._reload_journal()
+            except Exception:
+                self._ipc.release()
+                self._lock_depth -= 1
+                self._lock_owner = None
+                self._lock.release()
+                raise
 
     def _release(self) -> None:
         if self._lock_depth <= 0:
@@ -455,9 +715,35 @@ class PersistentCallBudget:
             raise BudgetPoisonedError("LOCK_UNDERFLOW")
         self._lock_depth -= 1
         if self._lock_depth == 0:
-            self._lock_owner = None
-            self._lock_exits += 1
+            try:
+                self._ipc.release()
+            finally:
+                self._lock_owner = None
+                self._lock_exits += 1
         self._lock.release()
+
+    def _reload_journal(self) -> None:
+        """Replace in-memory budget state with the journal currently on disk."""
+        if not self.journal_path.exists():
+            raise LedgerMissingBlocked("journal missing during locked reload")
+        text = self.journal_path.read_text(encoding="utf-8")
+        if text and any(not line.strip() for line in text.splitlines()):
+            raise LedgerCorruptError("blank line in journal")
+        self._last_seq = 0
+        self._intents = []
+        self._results_by_req = {}
+        self._last_result_mono_ms = None
+        self._stopped_reason = None
+        self._anomaly_open = False
+        seq = 0
+        for idx, raw in enumerate([line for line in text.splitlines() if line.strip()], start=1):
+            rec = _parse_journal_line(raw, idx, seq + 1)
+            seq = rec["seq"]
+            self._ingest(rec)
+        self._last_seq = seq
+        self._validate_loaded_result_order()
+        if self._anomaly_open:
+            self._poison("CLOCK_ANOMALY")
 
     def lock_health(self) -> Dict[str, object]:
         """Report whether the budget lock was left held. A mismatch means fail-closed."""
@@ -494,11 +780,39 @@ class PersistentCallBudget:
             raise LedgerMissingBlocked("journal missing after install; permanent block")
         if not self.marker_path.exists():
             raise LedgerMissingBlocked("protection marker missing")
+        if not self._paths["stamp"].exists():
+            raise LedgerMissingBlocked("install stamp missing")
         try:
-            _read_json(self._paths["registry"])
+            registry_file = _read_json(self._paths["registry"])
+            stamp = _read_json(self._paths["stamp"])
         except (OSError, json.JSONDecodeError, LedgerCorruptError) as exc:
-            raise LedgerCorruptError(f"install registry damaged: {exc}") from exc
+            raise LedgerCorruptError(f"install record damaged: {exc}") from exc
+        if stamp.get("integrity") != _stamp_integrity(stamp):
+            raise LedgerCorruptError("install stamp integrity mismatch")
+        recorded = _registry_read(self.registry_key)
+        if recorded is None:
+            raise InstallUnverifiedBlocked("windows install registry is missing")
+        expected_ledger = canonical_ledger_path(self.ledger_dir)
+        ids = {
+            str(registry_file.get("install_id") or ""),
+            str(stamp.get("install_id") or ""),
+            str(recorded.get("install_id") or ""),
+        }
+        if "" in ids or len(ids) != 1:
+            raise InstallUnverifiedBlocked("install id mismatch")
+        paths = {
+            str(registry_file.get("ledger_path") or registry_file.get("journal_dir") or ""),
+            str(stamp.get("ledger_path") or ""),
+            str(recorded.get("ledger_path") or ""),
+            expected_ledger,
+        }
+        if len(paths) != 1:
+            raise InstallUnverifiedBlocked("registered ledger path does not match this ledger")
         marker = _read_json(self.marker_path)
+        if str(marker.get("install_id") or "") != next(iter(ids)):
+            raise InstallUnverifiedBlocked("install marker id mismatch")
+        if str(marker.get("ledger_path") or "") != expected_ledger:
+            raise InstallUnverifiedBlocked("install marker ledger path mismatch")
         self._hold_until_mono_ms = int(marker.get("quiet_hold_until_mono_ms") or 0)
         self._hold_boot_id = str(marker.get("quiet_hold_boot_id") or "")
 
@@ -508,45 +822,40 @@ class PersistentCallBudget:
         raw_lines = [line for line in text.splitlines() if line.strip()]
         seq = 0
         for idx, raw in enumerate(raw_lines, start=1):
-            try:
-                rec = json.loads(raw)
-            except Exception as exc:
-                raise LedgerCorruptError(f"partial or invalid journal line {idx}: {exc}") from exc
-            if not isinstance(rec, dict) or rec.get("seq") != seq + 1:
-                raise LedgerCorruptError(f"sequence mismatch at line {idx}")
-            if rec.get("line_sha256") != _line_hash(rec):
-                raise LedgerCorruptError(f"checksum mismatch at seq {rec.get('seq')}")
-            seq = int(rec["seq"])
+            rec = _parse_journal_line(raw, idx, seq + 1)
+            seq = rec["seq"]
             self._ingest(rec)
         self._last_seq = seq
+        self._validate_loaded_result_order()
         self._rewrite_header()
         self._apply_boot_hold()
         self._apply_loaded_anomaly()
 
     def _ingest(self, rec: Dict[str, object]) -> None:
+        _validate_journal_record(rec)
         rtype = rec.get("record_type")
         if rtype == "TR_INTENT":
             self._intents.append(
                 IntentRecord(
-                    seq=int(rec["seq"]),
-                    request_id=str(rec["request_id"]),
-                    stock_code=str(rec["stock_code"]),
-                    call_class=str(rec["call_class"]),
-                    attempt_no=int(rec["attempt_no"]),
+                    seq=rec["seq"],
+                    request_id=rec["request_id"],
+                    stock_code=rec["stock_code"],
+                    call_class=rec["call_class"],
+                    attempt_no=rec["attempt_no"],
                     wall_ts=float(rec["started_at_ts"]),
-                    mono_ms=int(rec["started_monotonic_ms"]),
-                    boot_id=str(rec["boot_id"]),
-                    screen_no=str(rec["screen_no"]),
-                    tr_code=str(rec["tr_code"]),
-                    base_date=str(rec["base_date"]),
-                    adjust_flag=str(rec["adjust_flag"]),
-                    prev_next=int(rec["prev_next"]),
+                    mono_ms=rec["started_monotonic_ms"],
+                    boot_id=rec["boot_id"],
+                    screen_no=rec["screen_no"],
+                    tr_code=rec["tr_code"],
+                    base_date=rec["base_date"],
+                    adjust_flag=rec["adjust_flag"],
+                    prev_next=rec["prev_next"],
                 )
             )
         elif rtype == "TR_RESULT":
-            self._results_by_req[str(rec["request_id"])] = rec
-            mono = rec.get("result_monotonic_ms")
-            if isinstance(mono, int) and (self._last_result_mono_ms is None or mono > self._last_result_mono_ms):
+            self._results_by_req[rec["request_id"]] = rec
+            mono = rec["result_monotonic_ms"]
+            if self._last_result_mono_ms is None or mono > self._last_result_mono_ms:
                 self._last_result_mono_ms = mono
         elif rtype == "STOP":
             self._stopped_reason = str(rec.get("stop_reason") or "UNKNOWN")
@@ -554,6 +863,28 @@ class PersistentCallBudget:
             self._anomaly_open = True
         elif rtype == "CLOCK_ANOMALY_ACK":
             self._anomaly_open = False
+
+    def _validate_loaded_result_order(self) -> None:
+        seen_intents = set()
+        seen_results = set()
+        text = self.journal_path.read_text(encoding="utf-8")
+        seq = 0
+        for idx, raw in enumerate([line for line in text.splitlines() if line.strip()], start=1):
+            rec = _parse_journal_line(raw, idx, seq + 1)
+            seq = rec["seq"]
+            rtype = rec.get("record_type")
+            if rtype == "TR_INTENT":
+                request_id = rec["request_id"]
+                if request_id in seen_intents:
+                    raise LedgerCorruptError(f"duplicate TR_INTENT request_id {request_id}")
+                seen_intents.add(request_id)
+            elif rtype == "TR_RESULT":
+                request_id = rec["request_id"]
+                if request_id not in seen_intents:
+                    raise LedgerCorruptError(f"TR_RESULT without matching TR_INTENT {request_id}")
+                if request_id in seen_results:
+                    raise LedgerCorruptError(f"duplicate TR_RESULT request_id {request_id}")
+                seen_results.add(request_id)
 
     def _rewrite_header(self) -> None:
         payload = {
@@ -623,6 +954,7 @@ class PersistentCallBudget:
         rec = dict(payload)
         rec["seq"] = self._last_seq + 1
         rec["line_sha256"] = _line_hash(rec)
+        _validate_journal_record(rec)
         line = json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         try:
             _fsync_append_line(self.journal_path, line)
@@ -672,6 +1004,69 @@ class PersistentCallBudget:
     def missing_result_request_ids(self) -> List[str]:
         return [it.request_id for it in self._intents if it.request_id not in self._results_by_req]
 
+    def assert_no_unresolved_intents(self) -> None:
+        """Reload the journal under the cross-process lock and refuse unresolved TR_INTENT."""
+        self._acquire_or_fail()
+        try:
+            self._assert_no_unresolved_intents_unlocked()
+        finally:
+            self._release()
+
+    def _journal_records_unlocked(self) -> List[Dict[str, object]]:
+        if not self.journal_path.exists():
+            raise LedgerMissingBlocked("journal missing during unresolved-intent scan")
+        text = self.journal_path.read_text(encoding="utf-8")
+        if text and any(not line.strip() for line in text.splitlines()):
+            raise LedgerCorruptError("blank line in journal")
+        records: List[Dict[str, object]] = []
+        seq = 0
+        for idx, raw in enumerate([line for line in text.splitlines() if line.strip()], start=1):
+            rec = _parse_journal_line(raw, idx, seq + 1)
+            seq = rec["seq"]
+            records.append(rec)
+        if seq != self._last_seq:
+            raise LedgerCorruptError("journal sequence changed during unresolved-intent scan")
+        return records
+
+    def _validate_intent_result_pairs_unlocked(self) -> List[str]:
+        intent_ids: List[str] = []
+        seen_intents = set()
+        seen_results = set()
+        for rec in self._journal_records_unlocked():
+            rtype = rec.get("record_type")
+            if rtype == "TR_INTENT":
+                _validate_tr_intent_record(rec)
+                request_id = rec.get("request_id")
+                if type(request_id) is not str or request_id == "":
+                    raise LedgerCorruptError("TR_INTENT request_id is missing")
+                if request_id in seen_intents:
+                    raise LedgerCorruptError(f"duplicate TR_INTENT request_id {request_id}")
+                seen_intents.add(request_id)
+                intent_ids.append(request_id)
+            elif rtype == "TR_RESULT":
+                _validate_tr_result_record(rec)
+                request_id = rec.get("request_id")
+                if type(request_id) is not str or request_id == "":
+                    raise LedgerCorruptError("TR_RESULT request_id is missing")
+                if request_id not in seen_intents:
+                    raise LedgerCorruptError(f"TR_RESULT without matching TR_INTENT {request_id}")
+                if request_id in seen_results:
+                    raise LedgerCorruptError(f"duplicate TR_RESULT request_id {request_id}")
+                seen_results.add(request_id)
+        return [request_id for request_id in intent_ids if request_id not in seen_results]
+
+    def _assert_no_unresolved_intents_unlocked(self) -> None:
+        unresolved = self._validate_intent_result_pairs_unlocked()
+        memory_unresolved = [
+            it.request_id for it in self._intents if it.request_id not in self._results_by_req
+        ]
+        if unresolved != memory_unresolved:
+            raise LedgerCorruptError("journal unresolved TR_INTENT list does not match reloaded state")
+        if unresolved:
+            raise UnresolvedIntentError(
+                "unresolved TR_INTENT requires manual recovery: " + ",".join(unresolved)
+            )
+
     def quiet_hold_active(self) -> bool:
         return int(self.clock.mono_ms()) < int(self._hold_until_mono_ms) and self.clock.boot_id() == self._hold_boot_id
 
@@ -708,6 +1103,13 @@ class PersistentCallBudget:
         return max(waits)
 
     def can_issue_now(self, stock_code: str, base_date: str) -> Tuple[bool, str]:
+        self._acquire_or_fail()
+        try:
+            return self._can_issue_now_unlocked(stock_code, base_date)
+        finally:
+            self._release()
+
+    def _can_issue_now_unlocked(self, stock_code: str, base_date: str) -> Tuple[bool, str]:
         self._sync_boot()
         if self._poisoned:
             return False, f"POISONED:{self._poison_reason}"
@@ -745,9 +1147,12 @@ class PersistentCallBudget:
         call_class: str,
         prev_next: int = 0,
         parent_request_id: Optional[str] = None,
+        require_no_unresolved: bool = False,
     ) -> IntentRecord:
         self._acquire_or_fail()
         try:
+            if require_no_unresolved:
+                self._assert_no_unresolved_intents_unlocked()
             return self._record_intent_unlocked(
                 request_id=request_id,
                 stock_code=stock_code,
@@ -800,7 +1205,7 @@ class PersistentCallBudget:
             it.stock_code == stock_code and it.request_id not in self._results_by_req for it in self._intents
         ):
             raise RateLimitExceededError("INFLIGHT_DUPLICATE")
-        ok, reason = self.can_issue_now(stock_code, base_date)
+        ok, reason = self._can_issue_now_unlocked(stock_code, base_date)
         if not ok:
             if reason == "QUIET_HOLD":
                 raise QuietHoldError(reason)
@@ -870,6 +1275,7 @@ class PersistentCallBudget:
     ) -> Dict[str, object]:
         if self._poisoned and self._poison_reason == "HEADER_WRITE_FAILED":
             raise BudgetPoisonedError(self._poison_reason)
+        fetch_status = _require_allowed_fetch_status(fetch_status)
         wall = float(self.clock.wall())
         return self._append_raw(
             {
@@ -1007,29 +1413,49 @@ class ExclusiveSessionLock:
         self.release()
 
 
+_MODULE_ATTRS = ("ModuleName", "module_name", "name", "filename", "module_path", "path")
+
+
+def _module_texts(item: object) -> Optional[List[str]]:
+    """Extract module identity strings. None means the shape is not evidence."""
+    if item is None:
+        return None
+    if isinstance(item, (str, PurePath)):
+        text = str(item).strip()
+        return [text] if text else None
+    if isinstance(item, dict):
+        found = [str(item.get(key)).strip() for key in _MODULE_ATTRS if item.get(key)]
+        return found or None
+    found = []
+    saw_attr = False
+    for key in _MODULE_ATTRS:
+        if hasattr(item, key):
+            saw_attr = True
+            value = getattr(item, key)
+            if value:
+                found.append(str(value).strip())
+    if found:
+        return found
+    if saw_attr:
+        return None
+    return None
+
+
 def _normalize_modules(modules: object) -> Optional[List[str]]:
     """Return module name/path strings, or None when the shape is not evidence."""
     if modules is None:
         return None
-    if isinstance(modules, str):
-        text = modules.strip()
-        return [text] if text else None
-    if isinstance(modules, dict):
-        text = str(modules.get("ModuleName") or modules.get("name") or modules.get("path") or "").strip()
-        return [text] if text else None
-    if isinstance(modules, (list, tuple)):
-        names: List[str] = []
-        for item in modules:
-            if isinstance(item, str):
-                names.append(item)
-            elif isinstance(item, dict):
-                names.append(str(item.get("ModuleName") or item.get("name") or item.get("path") or ""))
-            else:
-                names.append(str(item))
-        if not any(name.strip() for name in names):
+    if isinstance(modules, (str, PurePath, dict)) or not isinstance(modules, (list, tuple)):
+        return _module_texts(modules)
+    names: List[str] = []
+    for item in modules:
+        texts = _module_texts(item)
+        if texts is None:
             return None
-        return names
-    return None
+        names.extend(texts)
+    if not any(name.strip() for name in names):
+        return None
+    return names
 
 
 def _thread_is_alive(ident: int) -> bool:
@@ -1070,7 +1496,15 @@ def classify_process_snapshot(
             hits.append("MAIN_PY")
         if name in KNOWN_OCX_EXE_NAMES:
             hits.append("OTHER_OCX")
-    evidence = {"pids": inspected, "self_pid": self_pid, "unknown_pids": list(unknown)}
+    evidence = {
+        "pids": inspected,
+        "self_pid": self_pid,
+        "unknown_pids": list(unknown),
+        "examined_pid_count": len(rows),
+        "inspected_pid_count": len(inspected),
+        "unknown_pid_count": len(unknown),
+        "khopenapi_found": "OTHER_OCX" in hits,
+    }
     if unknown:
         return "UNKNOWN", ["UNINSPECTABLE:" + ",".join(unknown)], evidence
     if "MAIN_PY" in hits:
@@ -1152,6 +1586,36 @@ def _append_scan_audit(
             ensure_ascii=False,
         ),
     )
+
+
+def scan_windows_processes(self_pid: Optional[int] = None) -> Dict[str, object]:
+    """Run the read-only Windows scanner and return timing plus PID counts.
+
+    Access failures stay UNKNOWN. A failed inspection is never rewritten as CLEAN.
+    This function does not initialize OCX or log in.
+    """
+    started = datetime.now().astimezone().isoformat()
+    started_mono = time.monotonic()
+    result = default_process_scanner(self_pid)
+    status, rules, evidence = _normalize_scan_result(result)
+    if status == "CLEAN" and not any(str(rule).startswith("CLEAN_BASIS:") for rule in rules):
+        status = "UNKNOWN"
+        rules = ["MISSING_CLEAN_BASIS", *rules]
+    ended = datetime.now().astimezone().isoformat()
+    return {
+        "started_at": started,
+        "ended_at": ended,
+        "elapsed_sec": round(time.monotonic() - started_mono, 3),
+        "status": status,
+        "rules": rules,
+        "examined_pid_count": int(evidence.get("examined_pid_count") or 0),
+        "inspected_pid_count": int(evidence.get("inspected_pid_count") or len(evidence.get("pids") or [])),
+        "unknown_pid_count": int(evidence.get("unknown_pid_count") or len(evidence.get("unknown_pids") or [])),
+        "khopenapi_found": bool(evidence.get("khopenapi_found")),
+        "self_pid": evidence.get("self_pid"),
+        "ocx_initialized": False,
+        "login_attempted": False,
+    }
 
 
 def ensure_exclusive_environment(

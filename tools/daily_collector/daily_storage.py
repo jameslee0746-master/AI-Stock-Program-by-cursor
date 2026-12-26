@@ -108,6 +108,29 @@ class DailyBarStorage:
                     UNIQUE(source, stock_code, trade_date, adjusted_price_flag)
                 );
 
+                CREATE TABLE IF NOT EXISTS daily_bars_quarantine (
+                    quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    stock_code TEXT NOT NULL,
+                    response_stock_code_raw TEXT NOT NULL,
+                    stock_name TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    open_price INTEGER,
+                    high_price INTEGER,
+                    low_price INTEGER,
+                    close_price INTEGER,
+                    volume INTEGER,
+                    trading_value_raw TEXT,
+                    trading_value_assumed_krw INTEGER,
+                    trading_value_unit_status TEXT NOT NULL,
+                    adjusted_price_flag TEXT NOT NULL,
+                    fetch_timestamp TEXT NOT NULL,
+                    fetch_status TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    parse_errors_json TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS daily_bars_history (
                     history_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source TEXT NOT NULL,
@@ -183,16 +206,102 @@ class DailyBarStorage:
                 ),
             )
 
-    def save_bars(self, bars: Sequence[ParsedDailyBar]) -> Dict[str, int]:
-        """Insert new bars without ever overwriting existing rows.
+    def _quarantine_reason(self, bar: ParsedDailyBar, expected_stock_code: Optional[str]) -> Optional[str]:
+        if bar.fetch_status != "OK" or bar.parse_errors:
+            return "PARSE_ERROR"
+        if expected_stock_code and bar.stock_code != expected_stock_code:
+            return "STOCK_CODE_MISMATCH"
+        if not bar.trade_date:
+            return "MISSING_TRADE_DATE"
+        prices = (bar.open_price, bar.high_price, bar.low_price, bar.close_price)
+        if any(not isinstance(price, int) or price <= 0 for price in prices):
+            return "PRICE_INVALID"
+        if (
+            bar.high_price < bar.low_price
+            or bar.high_price < bar.open_price
+            or bar.high_price < bar.close_price
+            or bar.low_price > bar.open_price
+            or bar.low_price > bar.close_price
+        ):
+            return "PRICE_ANOMALY"
+        if bar.volume is None or bar.volume < 0:
+            return "MISSING_OR_INVALID_VOLUME"
+        if bar.trading_value_raw is None or not str(bar.trading_value_raw).strip():
+            return "MISSING_TRADING_VALUE"
+        if bar.trading_value_assumed_krw is None:
+            return "UNPARSEABLE_TRADING_VALUE"
+        return None
+
+    def _insert_quarantine(self, conn: sqlite3.Connection, bar: ParsedDailyBar, reason: str) -> None:
+        raw_code = ""
+        if isinstance(bar.raw_fields, dict):
+            raw_code = str(bar.raw_fields.get("종목코드", ""))
+        conn.execute(
+            """
+            INSERT INTO daily_bars_quarantine (
+                source, stock_code, response_stock_code_raw, stock_name, trade_date,
+                open_price, high_price, low_price, close_price, volume,
+                trading_value_raw, trading_value_assumed_krw, trading_value_unit_status,
+                adjusted_price_flag, fetch_timestamp, fetch_status, request_id,
+                reason, parse_errors_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                bar.source,
+                bar.stock_code,
+                raw_code,
+                bar.stock_name,
+                bar.trade_date or "",
+                bar.open_price,
+                bar.high_price,
+                bar.low_price,
+                bar.close_price,
+                bar.volume,
+                bar.trading_value_raw,
+                bar.trading_value_assumed_krw,
+                bar.trading_value_unit_status,
+                bar.adjusted_price_flag,
+                bar.fetch_timestamp,
+                bar.fetch_status,
+                bar.request_id,
+                reason,
+                json.dumps(bar.parse_errors, ensure_ascii=False),
+            ),
+        )
+
+    def save_bars(
+        self,
+        bars: Sequence[ParsedDailyBar],
+        *,
+        expected_stock_code: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """Insert only fully validated OK rows. Failed rows go to quarantine, never daily_bars.
 
         Duplicate keys with identical values -> counted as unchanged.
         Duplicate keys with different values -> original row kept intact, new row logged in history.
-        Rows with missing trade_date -> logged in history with change_type='MISSING_TRADE_DATE'.
         """
-        stats = {"inserted": 0, "unchanged": 0, "history_changed": 0, "invalid_date_history": 0}
+        stats = {
+            "inserted": 0,
+            "unchanged": 0,
+            "history_changed": 0,
+            "invalid_date_history": 0,
+            "quarantined": 0,
+        }
+        date_counts: Dict[str, int] = {}
+        for bar in bars:
+            if bar.trade_date:
+                date_counts[bar.trade_date] = date_counts.get(bar.trade_date, 0) + 1
         with self._connect() as conn:
             for b in bars:
+                reason = self._quarantine_reason(b, expected_stock_code)
+                if reason is None and b.trade_date and date_counts.get(b.trade_date, 0) > 1:
+                    reason = "DUPLICATE_TRADE_DATE"
+                if reason is not None:
+                    self._insert_quarantine(conn, b, reason)
+                    stats["quarantined"] += 1
+                    if reason == "MISSING_TRADE_DATE":
+                        stats["invalid_date_history"] += 1
+                    continue
                 if not b.trade_date:
                     conn.execute(
                         """
@@ -310,6 +419,19 @@ class DailyBarStorage:
             else:
                 rows = conn.execute(
                     "SELECT * FROM daily_bars ORDER BY stock_code ASC, trade_date ASC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def fetch_quarantine(self, stock_code: Optional[str] = None) -> List[Dict[str, object]]:
+        with self._connect() as conn:
+            if stock_code:
+                rows = conn.execute(
+                    "SELECT * FROM daily_bars_quarantine WHERE stock_code = ? ORDER BY quarantine_id ASC",
+                    (stock_code,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM daily_bars_quarantine ORDER BY quarantine_id ASC"
                 ).fetchall()
         return [dict(r) for r in rows]
 

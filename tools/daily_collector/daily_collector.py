@@ -6,10 +6,12 @@ TradingEngine, order_safety.py, or Stage2C Guard.
 """
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .call_budget import (
@@ -23,13 +25,11 @@ from .call_budget import (
     ensure_exclusive_environment,
 )
 from .config import (
-    ALLOWED_RQ_NAME,
     ALLOWED_TR_CODE,
     DATA_SOURCE_KIWOOM_OPT10081,
-    KOA_OUTPUT_FIELDS,
     DailyCollectorConfig,
 )
-from .daily_guard import DailyBarGuard
+from .daily_guard import DailyBarGuard, DailyGuardViolation, make_rq_name
 from .daily_parser import ParsedDailyBar, parse_opt10081_rows
 from .daily_storage import DailyBarStorage
 from .daily_validator import ValidationReport, validate_daily_bars
@@ -59,7 +59,7 @@ class DailyBarCollector:
     def __init__(
         self,
         *,
-        ocx: Any,
+        gateway: Any,
         config: DailyCollectorConfig,
         allowed_stock_codes: List[str],
         fixed_adjust_flag: str = "1",
@@ -78,9 +78,15 @@ class DailyBarCollector:
         self._pump_events = pump_events_fn
         self._process_scanner = process_scanner
 
+        ensure_exclusive_environment(
+            process_scanner,
+            audit_path=self.config.scan_audit_path,
+            stage="COLLECTOR_START",
+        )
         self.budget = budget or PersistentCallBudget(
             self.config.ledger_dir,
             protected_root=self.config.resolved_protected_root(),
+            registry_key=self.config.resolved_registry_key(),
             min_interval_sec=self.config.min_interval_sec,
             max_per_second=self.config.max_per_second,
             max_per_minute=self.config.max_per_minute,
@@ -91,7 +97,7 @@ class DailyBarCollector:
         )
         self.storage = storage or DailyBarStorage(self.config.storage_root)
         self.guard = DailyBarGuard(
-            ocx,
+            gateway,
             self.budget,
             allowed_stock_codes,
             fixed_adjust_flag=fixed_adjust_flag,
@@ -104,8 +110,39 @@ class DailyBarCollector:
         )
 
         self._pending_tr: Optional[Dict[str, Any]] = None
+        self._discarded_requests: List[Dict[str, Any]] = []
+        self._discarded_rq_names = set()
         self._last_msg_category: str = ""
+        self._tr_audit_path = Path(self.config.logs_dir) / "tr_audit.jsonl"
         self.guard.bind_events(self._on_receive_tr_data, self._on_receive_msg)
+
+    def _audit_tr(self, event: str, **fields: Any) -> None:
+        record = {"event": event, "at_utc": datetime.now(timezone.utc).isoformat(), **fields}
+        self.config.logs_dir.mkdir(parents=True, exist_ok=True)
+        with open(self._tr_audit_path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _discard_pending(self, reason: str) -> None:
+        pending = self._pending_tr
+        self._pending_tr = None
+        if pending is None:
+            return
+        discarded = {
+            "request_id": pending.get("request_id"),
+            "expected_rq_name": pending.get("expected_rq_name"),
+            "expected_tr_code": pending.get("expected_tr_code"),
+            "expected_screen_no": pending.get("expected_screen_no"),
+            "reason": reason,
+        }
+        rq_name = str(pending.get("expected_rq_name") or "")
+        if rq_name:
+            self._discarded_rq_names.add(rq_name)
+        self._discarded_requests.append(discarded)
+        self._audit_tr("PENDING_DISCARDED", **discarded)
+        if reason == "TIMEOUT":
+            self.guard.timeout_tr_request(rq_name)
+        else:
+            self.guard.fail_tr_request()
 
     def use_process_scanner(self, scanner: Callable[[], Tuple[str, List[str]]]) -> None:
         self._process_scanner = scanner
@@ -130,33 +167,143 @@ class DailyBarCollector:
         prev_next: str,
         *_extra: Any,
     ) -> None:
-        if self._pending_tr is None:
+        received = {
+            "screen_no": str(screen_no or "").strip(),
+            "rq_name": str(rq_name or "").strip(),
+            "tr_code": str(tr_code or "").strip(),
+        }
+        pending = self._pending_tr
+        if pending is None:
+            self._audit_tr("UNMATCHED_TR_RESPONSE", reason="NO_PENDING_REQUEST", result="RESPONSE_REJECTED", **received)
             return
-        self.guard.enter_tr_response(tr_code)
+        mismatches = []
+        if received["screen_no"] != str(pending.get("expected_screen_no") or ""):
+            mismatches.append("SCREEN_NO")
+        if received["rq_name"] != str(pending.get("expected_rq_name") or ""):
+            mismatches.append("RQ_NAME")
+        if received["tr_code"].lower() != str(pending.get("expected_tr_code") or "").lower():
+            mismatches.append("TR_CODE")
+        if received["rq_name"] in self._discarded_rq_names:
+            mismatches.append("DISCARDED_RQ_NAME")
+        if mismatches:
+            self._audit_tr(
+                "TR_RESPONSE_MISMATCH",
+                request_id=pending.get("request_id"),
+                expected_screen_no=pending.get("expected_screen_no"),
+                expected_rq_name=pending.get("expected_rq_name"),
+                expected_tr_code=pending.get("expected_tr_code"),
+                mismatches=mismatches,
+                result="RESPONSE_REJECTED",
+                **received,
+            )
+            return
         try:
-            cnt = self.guard.get_repeat_cnt(tr_code, rq_name)
-            rows: List[Dict[str, str]] = []
-            for i in range(cnt):
-                row: Dict[str, str] = {}
-                for field_name in KOA_OUTPUT_FIELDS:
-                    row[field_name] = self.guard.get_comm_data(tr_code, rq_name, i, field_name)
-                rows.append(row)
-            self._pending_tr["received"] = True
-            self._pending_tr["repeat_cnt"] = cnt
-            self._pending_tr["prev_next"] = str(prev_next or "0").strip()
-            self._pending_tr["rows"] = rows
-        finally:
-            self.guard.exit_tr_response()
+            extracted = self.guard.process_tr_response(
+                received["screen_no"],
+                received["rq_name"],
+                received["tr_code"],
+            )
+        except DailyGuardViolation as exc:
+            if self.guard.tr_state == "BLOCKED":
+                error = str(self.guard.callback_error or exc)
+                pending["callback_error"] = error
+                pending["response_result"] = "RESPONSE_PROCESSING_FAILED"
+                pending["received"] = False
+                pending["rows"] = []
+                self._audit_tr(
+                    "RESPONSE_PROCESSING_FAILED",
+                    request_id=pending.get("request_id"),
+                    rq_name=pending.get("expected_rq_name"),
+                    error=error,
+                    result="RESPONSE_PROCESSING_FAILED",
+                )
+                return
+            self._audit_tr(
+                "TR_RESPONSE_REJECTED",
+                request_id=pending.get("request_id"),
+                expected_rq_name=pending.get("expected_rq_name"),
+                result="RESPONSE_REJECTED",
+                error=str(exc),
+                **received,
+            )
+            return
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            pending["callback_error"] = error
+            pending["response_result"] = "RESPONSE_PROCESSING_FAILED"
+            pending["received"] = False
+            pending["rows"] = []
+            if self.guard.tr_state != "BLOCKED":
+                self.guard.fail_response_processing(error)
+            self._audit_tr(
+                "RESPONSE_PROCESSING_FAILED",
+                request_id=pending.get("request_id"),
+                rq_name=pending.get("expected_rq_name"),
+                error=error,
+                result="RESPONSE_PROCESSING_FAILED",
+            )
+            return
+        if self._pending_tr is not pending:
+            self._audit_tr("TR_RESPONSE_MISMATCH", reason="PENDING_REPLACED", request_id=pending.get("request_id"))
+            self.guard.fail_response_processing("PENDING_REPLACED")
+            pending["callback_error"] = "PENDING_REPLACED"
+            pending["response_result"] = "RESPONSE_PROCESSING_FAILED"
+            pending["received"] = False
+            pending["rows"] = []
+            return
+        pending["received"] = True
+        pending["repeat_cnt"] = int(extracted["repeat_cnt"])
+        pending["prev_next"] = str(prev_next or "0").strip()
+        pending["rows"] = list(extracted["rows"])
+        pending["response_result"] = "RESPONSE_OK"
+
+    def _clock_mono_ms(self) -> int:
+        mono = getattr(self._clock, "mono_ms", None)
+        if not callable(mono):
+            raise RuntimeError("TR timeout requires a monotonic clock")
+        return int(mono())
+
+    def _clock_boot_id(self) -> str:
+        boot = getattr(self._clock, "boot_id", None)
+        if not callable(boot):
+            raise RuntimeError("TR timeout requires a boot id")
+        return str(boot())
 
     def _wait_for_tr_response(self, timeout_sec: float) -> bool:
-        deadline = self._clock() + timeout_sec
+        start_mono = self._clock_mono_ms()
+        start_boot = self._clock_boot_id()
+        deadline = start_mono + int(round(float(timeout_sec) * 1000.0))
         while self._pending_tr is not None and not self._pending_tr["received"]:
-            if self._clock() >= deadline:
+            if self._pending_tr.get("callback_error"):
+                return False
+            if self._clock_boot_id() != start_boot:
+                self._audit_tr(
+                    "TR_WAIT_BOOT_CHANGED",
+                    request_id=self._pending_tr.get("request_id"),
+                    start_boot=start_boot,
+                    observed_boot=self._clock_boot_id(),
+                )
+                self._discard_pending("BOOT_CHANGED")
+                return False
+            now = self._clock_mono_ms()
+            if now < start_mono:
+                self._audit_tr(
+                    "TR_WAIT_MONOTONIC_BACKWARD",
+                    request_id=self._pending_tr.get("request_id"),
+                    start_mono=start_mono,
+                    observed_mono=now,
+                )
+                self._discard_pending("MONOTONIC_BACKWARD")
+                return False
+            if now >= deadline:
+                self._discard_pending("TIMEOUT")
                 return False
             if self._pump_events is not None:
                 self._pump_events(0.05)
             else:
                 self._sleep(0.01)
+            if self._pending_tr is not None and self._pending_tr.get("callback_error"):
+                return False
         return self._pending_tr is not None and bool(self._pending_tr["received"])
 
     def collect_stock(
@@ -198,6 +345,16 @@ class DailyBarCollector:
         parent_req_id: Optional[str] = None
         call_class = "INITIAL"
         attempts_used = 0
+
+        if self.guard.tr_state == "BLOCKED":
+            return StockCollectionResult(
+                stock_code=stock_code,
+                base_date=base_date,
+                status="RESPONSE_PROCESSING_FAILED",
+                attempts_used=attempts_used,
+                fail_reason=self.guard.callback_error or "GATEWAY_BLOCKED",
+                request_ids=request_ids,
+            )
 
         while True:
             ensure_exclusive_environment(
@@ -253,8 +410,12 @@ class DailyBarCollector:
             req_id = f"req-{uuid.uuid4().hex[:12]}"
             request_ids.append(req_id)
             self._last_msg_category = ""
+            rq_name = make_rq_name(req_id)
             self._pending_tr = {
                 "request_id": req_id,
+                "expected_rq_name": rq_name,
+                "expected_tr_code": ALLOWED_TR_CODE,
+                "expected_screen_no": None,
                 "received": False,
                 "repeat_cnt": 0,
                 "prev_next": "0",
@@ -265,14 +426,17 @@ class DailyBarCollector:
             self.guard.set_input_value("기준일자", base_date)
             self.guard.set_input_value("수정주가구분", self._fixed_adjust_flag)
 
+            screen_no = self.guard.allocate_screen_no()
+            self._pending_tr["expected_screen_no"] = str(screen_no)
             try:
-                ret, _screen_no = self.guard.comm_rq_opt10081(
+                ret, screen_no = self.guard.comm_rq_opt10081(
                     request_id=req_id,
-                    rq_name=ALLOWED_RQ_NAME,
+                    rq_name=rq_name,
                     tr_code=ALLOWED_TR_CODE,
                     prev_next=prev_next_arg,
                     call_class=call_class,
                     parent_request_id=parent_req_id,
+                    screen_no=screen_no,
                 )
             except QuietHoldError as exc:
                 self._pending_tr = None
@@ -308,6 +472,9 @@ class DailyBarCollector:
 
             attempts_used += 1
 
+            if self._pending_tr is not None and self._pending_tr.get("callback_error"):
+                return self._fail_response_processing(stock_code, base_date, req_id, ret, attempts_used, request_ids)
+
             # Check CommRqData return value (0 = accepted; negative = error).
             if ret in HARD_STOP_TR_ERRORS or self._last_msg_category == "RATE_MESSAGE":
                 self.budget.record_result(
@@ -319,6 +486,7 @@ class DailyBarCollector:
                 )
                 self.budget.record_stop("RATE_MESSAGE")
                 self._pending_tr = None
+                self.guard.fail_tr_request()
                 return StockCollectionResult(
                     stock_code=stock_code,
                     base_date=base_date,
@@ -338,6 +506,7 @@ class DailyBarCollector:
                     msg_category=self._last_msg_category,
                 )
                 self._pending_tr = None
+                self.guard.fail_tr_request()
                 return StockCollectionResult(
                     stock_code=stock_code,
                     base_date=base_date,
@@ -356,6 +525,7 @@ class DailyBarCollector:
                     msg_category=self._last_msg_category,
                 )
                 self._pending_tr = None
+                self.guard.fail_tr_request()
                 parent_req_id = req_id
                 call_class = "RETRY"
                 if self.budget.attempts_for_stock(stock_code, base_date) >= self.config.max_attempts_per_stock:
@@ -372,6 +542,8 @@ class DailyBarCollector:
                 continue
 
             received = self._wait_for_tr_response(self.config.tr_timeout_sec)
+            if self._pending_tr is not None and self._pending_tr.get("callback_error"):
+                return self._fail_response_processing(stock_code, base_date, req_id, ret, attempts_used, request_ids)
             if not received:
                 self.budget.record_result(
                     request_id=req_id,
@@ -463,7 +635,7 @@ class DailyBarCollector:
                 official_trading_calendar=official_trading_calendar,
                 raw_trade_dates_before_sort=raw_dates_before_sort,
             )
-            storage_stats = self.storage.save_bars(parsed_bars)
+            storage_stats = self.storage.save_bars(parsed_bars, expected_stock_code=stock_code)
             return StockCollectionResult(
                 stock_code=stock_code,
                 base_date=base_date,
@@ -475,6 +647,40 @@ class DailyBarCollector:
                 fail_reason="" if validation.is_valid else ";".join(validation.errors[:5]),
                 request_ids=request_ids,
             )
+
+    def _fail_response_processing(
+        self,
+        stock_code: str,
+        base_date: str,
+        request_id: str,
+        comm_rq_return: int,
+        attempts_used: int,
+        request_ids: List[str],
+    ) -> StockCollectionResult:
+        pending = self._pending_tr or {}
+        error = str(pending.get("callback_error") or self.guard.callback_error or "RESPONSE_PROCESSING_FAILED")
+        self.budget.record_result(
+            request_id=request_id,
+            fetch_status="RESPONSE_PROCESSING_FAILED",
+            comm_rq_return=comm_rq_return,
+            fail_reason=error,
+            msg_category=self._last_msg_category,
+        )
+        self._audit_tr(
+            "RESPONSE_PROCESSING_FAILED",
+            request_id=request_id,
+            rq_name=pending.get("expected_rq_name"),
+            error=error,
+            result="RESPONSE_PROCESSING_FAILED",
+        )
+        return StockCollectionResult(
+            stock_code=stock_code,
+            base_date=base_date,
+            status="RESPONSE_PROCESSING_FAILED",
+            attempts_used=attempts_used,
+            fail_reason=error,
+            request_ids=request_ids,
+        )
 
     def shutdown(self) -> None:
         self.guard.shutdown()

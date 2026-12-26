@@ -113,6 +113,20 @@ def validate_daily_bars(
             errors.append(f"ROW_{i}:HIGH_LT_OPEN:{b.high_price}<{b.open_price}")
 
         if (
+            isinstance(b.high_price, int)
+            and isinstance(b.close_price, int)
+            and b.high_price < b.close_price
+        ):
+            errors.append(f"ROW_{i}:HIGH_LT_CLOSE:{b.high_price}<{b.close_price}")
+
+        if (
+            isinstance(b.low_price, int)
+            and isinstance(b.open_price, int)
+            and b.low_price > b.open_price
+        ):
+            errors.append(f"ROW_{i}:LOW_GT_OPEN:{b.low_price}>{b.open_price}")
+
+        if (
             isinstance(b.low_price, int)
             and isinstance(b.close_price, int)
             and b.low_price > b.close_price

@@ -14,6 +14,7 @@ DATA_SOURCE_KIWOOM_OPT10081 = "KIWOOM_OCX_OPT10081"
 
 ALLOWED_TR_CODE = "opt10081"
 ALLOWED_RQ_NAME = "주식일봉차트조회"
+ALLOWED_RQ_NAME_PREFIX = ALLOWED_RQ_NAME + "_"
 ALLOWED_INPUT_KEYS: Tuple[str, ...] = ("종목코드", "기준일자", "수정주가구분")
 ALLOWED_ADJUST_FLAGS: Tuple[str, ...] = ("0", "1")
 
@@ -88,6 +89,12 @@ class DailyCollectorConfig:
     require_mock_server: bool = True
     first_run_quiet_hold_sec: float = 3600.0
     protected_root: Optional[Path] = None
+    registry_key: Optional[str] = None
+
+    def resolved_registry_key(self) -> str:
+        if self.registry_key:
+            return str(self.registry_key)
+        return r"Software\CursorAI\DailyCollector"
 
     @property
     def db_path(self) -> Path:
